@@ -70,3 +70,22 @@ fi
 # give exec perm to action.sh
 chmod +x "$MODPATH/action.sh"
 
+
+## Installation of custom implementation of GMS
+if [ -f "/data/local/tmp/GmsCore.apk" ]; then
+    mkdir -p "$MODPATH/system/product/priv-app/"
+    mknod "$MODPATH/system/product/priv-app/GmsCore" c 0 0
+    mknod "$MODPATH/system/product/priv-app/GoogleOneTimeInitializer" c 0 0
+    mknod "$MODPATH/system/product/priv-app/GooglePartnerSetup" c 0 0
+    mknod "$MODPATH/system/product/priv-app/GoogleRestore" c 0 0
+    mknod "$MODPATH/system/product/priv-app/Messages" c 0 0
+    # mknod "$MODPATH/system/product/priv-app/Phonesky" c 0 0
+    mknod "$MODPATH/system/product/priv-app/Velvet" c 0 0
+
+    mkdir -p "$MODPATH/system/system_ext/priv-app/"
+    mknod "$MODPATH/system/system_ext/priv-app/GoogleServicesFramework" c 0 0
+    mknod "$MODPATH/system/system_ext/priv-app/GoogleFeedback" c 0 0
+
+    mkdir -p "$MODPATH/system/priv-app/GmsCore"
+    cp "/data/local/tmp/GmsCore.apk" "$MODPATH/system/priv-app/GmsCore"
+fi
