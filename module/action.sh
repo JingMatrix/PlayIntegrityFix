@@ -71,29 +71,47 @@ download "$BETA_URL" PIXEL_LATEST_HTML
 # Always use the latest available version page
 mv -f PIXEL_LATEST_HTML PIXEL_BETA_HTML
 
-# Get OTA information, specifically for the QPR (Quarterly Platform Release) build
-OTA_URL="https://developer.android.com$(grep -o 'href=".*download-ota.*"' PIXEL_BETA_HTML | grep 'qpr' | cut -d\" -f2 | head -n1)"
-download "$OTA_URL" PIXEL_OTA_HTML
+# Get Factory Image information, specifically for the QPR (Quarterly Platform Release) build
+FI_URL="https://developer.android.com$(grep -o 'href=".*download.*"' PIXEL_BETA_HTML | grep 'qpr' | cut -d\" -f2 | head -n1)"
+download "$FI_URL" PIXEL_FI_HTML
 
 # Extract device information
-MODEL_LIST="$(grep -A1 'tr id=' PIXEL_OTA_HTML | grep 'td' | sed 's;.*<td>\(.*\)</td>;\1;')"
-PRODUCT_LIST="$(grep -o 'tr id="[^"]*"' PIXEL_OTA_HTML | awk -F\" '{print $2 "_beta"}')"
-OTA_LIST="$(grep 'ota/.*_beta' PIXEL_OTA_HTML | cut -d\" -f2)"
+MODEL_LIST="$(grep -A1 'tr id=' PIXEL_FI_HTML | grep 'td' | sed 's;.*<td>\(.*\)</td>.*;\1;')"
+PRODUCT_LIST="$(grep -o 'tr id="[^"]*"' PIXEL_FI_HTML | awk -F\" '{print $2 "_beta"}')"
 
 # Select and configure device
 echo "- Selecting Pixel Beta device ..."
 [ -z "$PRODUCT" ] && set_random_beta
 echo "$MODEL ($PRODUCT)"
+DEVICE="$(echo "$PRODUCT" | sed 's/_beta//')"
 
-# Get device fingerprint and security patch from OTA metadata
-(ulimit -f 2; download "$(echo "$OTA_LIST" | grep "$PRODUCT")" PIXEL_ZIP_METADATA) >/dev/null 2>&1
-FINGERPRINT="$(strings PIXEL_ZIP_METADATA | grep -am1 'post-build=' | cut -d= -f2)"
-SECURITY_PATCH="$(strings PIXEL_ZIP_METADATA | grep -am1 'security-patch-level=' | cut -d= -f2)"
+echo "- Crawling Android Flash Tool for latest Pixel Canary build info ..."
+download "https://flash.android.com/" PIXEL_FLASH_HTML
+API_KEY="$(grep -o '<body data-client-config=.*' PIXEL_FLASH_HTML | cut -d\; -f2 | cut -d\& -f1)"
+
+API_URL="https://content-flashstation-pa.googleapis.com/v1/builds?product=$PRODUCT&key=$API_KEY"
+if command -v curl > /dev/null 2>&1; then
+	curl --connect-timeout 10 -s -H "Referer: https://flash.android.com" "$API_URL" > PIXEL_STATION_JSON || download_fail "$API_URL"
+else
+	busybox wget -T 10 --no-check-certificate --header "Referer: https://flash.android.com" -qO - "$API_URL" > PIXEL_STATION_JSON || download_fail "$API_URL"
+fi
+
+tac PIXEL_STATION_JSON | grep -m1 -A13 '"canary": true' > PIXEL_CANARY_JSON
+ID="$(grep 'releaseCandidateName' PIXEL_CANARY_JSON | cut -d\" -f4)"
+INCREMENTAL="$(grep 'buildId' PIXEL_CANARY_JSON | cut -d\" -f4)"
+CANARY_ID="$(grep '"id"' PIXEL_CANARY_JSON | sed -e 's;.*canary-\(.*\)".*;\1;' -e 's;^\(.\{4\}\);\1-;')"
+
+FINGERPRINT="google/$PRODUCT/$DEVICE:CANARY/$ID/$INCREMENTAL:user/release-keys"
+
+download "https://source.android.com/docs/security/bulletin/pixel" PIXEL_SECBULL_HTML
+SECURITY_PATCH="$(grep "<td>$CANARY_ID" PIXEL_SECBULL_HTML | sed 's;.*<td>\(.*\)</td>;\1;')"
+if [ -z "$SECURITY_PATCH" ] &&[ -n "$CANARY_ID" ]; then
+	SECURITY_PATCH="${CANARY_ID}-05"
+fi
 
 # Validate required field to prevent empty pif.json
-if [ -z "$FINGERPRINT" ] || [ -z "$SECURITY_PATCH" ]; then
-	# link to download pixel rom metadata that skipped connection check due to ulimit
-	download_fail "https://dl.google.com"
+if [ -z "$ID" ] || [ -z "$INCREMENTAL" ] || [ -z "$SECURITY_PATCH" ]; then
+	download_fail "https://content-flashstation-pa.googleapis.com"
 fi
 
 echo "- Dumping values to pif.json ..."
