@@ -1,10 +1,8 @@
 [versions]
-agp = "8.8.2"
-cxx = "27.0.12077973"
+agp = "9.3.1"
 hiddenapibypass = "6.1"
 
 [libraries]
-cxx = { group = "org.lsposed.libcxx", name = "libcxx", version.ref = "cxx" }
 hiddenapibypass = { group = "org.lsposed.hiddenapibypass", name = "hiddenapibypass", version.ref = "hiddenapibypass" }
 
 [plugins]
