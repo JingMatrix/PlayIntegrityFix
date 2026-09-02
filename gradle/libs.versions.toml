@@ -1,9 +1,7 @@
 [versions]
 agp = "9.3.1"
-hiddenapibypass = "6.1"
 
 [libraries]
-hiddenapibypass = { group = "org.lsposed.hiddenapibypass", name = "hiddenapibypass", version.ref = "hiddenapibypass" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

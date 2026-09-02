@@ -17,6 +17,18 @@ echo "[+] PlayIntegrityFix $version"
 echo "[+] $(basename "$0")"
 printf "\n\n"
 
+# PIF relies on a hardware-attestation backend (TrickyStore or TEESimulator)
+# for the key attestation verdict; warn early if neither is installed.
+tee_active() {
+	[ -d "$1" ] && [ ! -f "$1/disable" ] && [ ! -f "$1/remove" ]
+}
+if ! tee_active /data/adb/modules/tricky_store && ! tee_active /data/adb/modules/teesim; then
+	echo "[!] Neither TrickyStore nor TEESimulator is installed."
+	echo "[!] Key attestation will not be spoofed and Play Integrity may fail."
+	echo "[!] Please install one of them."
+	printf "\n"
+fi
+
 sleep_pause() {
 	# APatch and KernelSU needs this
 	# but not KSU_NEXT, MMRL

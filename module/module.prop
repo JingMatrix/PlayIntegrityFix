@@ -3,5 +3,5 @@ name=Play Integrity Fix
 version=v19.1
 versionCode=19100
 author=JingMatrix & chiteroman
-description=Universal modular fix for Play Integrity (and SafetyNet) on devices running Android 8-15
+description=Spoof device fingerprint and sensitive properties; requires TrickyStore or TEESimulator for key attestation
 updateJson=https://raw.githubusercontent.com/JingMatrix/PlayIntegrityFix/main/update.json

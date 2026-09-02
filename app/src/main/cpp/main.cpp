@@ -8,9 +8,8 @@
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, "zygisk-PIF", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "zygisk-PIF", __VA_ARGS__)
 
-#define DEX_PATH "/data/adb/modules/playintegrityfix/classes.dex"
-
 #define TS_PATH "/data/adb/modules/tricky_store"
+#define TEE_PATH "/data/adb/modules/teesim"
 
 #define DEFAULT_JSON "/data/adb/modules/playintegrityfix/pif.json"
 #define CUSTOM_JSON_FORK "/data/adb/modules/playintegrityfix/custom.pif.json"
@@ -172,16 +171,10 @@ public:
 
         int fd = api->connectCompanion();
 
-        size_t dexSize = 0, jsonSize = 0;
+        size_t jsonSize = 0;
         std::string jsonStr;
 
-        xread(fd, &dexSize, sizeof(size_t));
         xread(fd, &jsonSize, sizeof(size_t));
-
-        if (dexSize > 0) {
-            dexVector.resize(dexSize);
-            xread(fd, dexVector.data(), dexSize);
-        }
 
         if (jsonSize > 0) {
             jsonStr.resize(jsonSize);
@@ -189,42 +182,26 @@ public:
             json = nlohmann::json::parse(jsonStr, nullptr, false, true);
         }
 
-        bool trickyStore = false;
-        xread(fd, &trickyStore, sizeof(bool));
-
-        bool testSignedRom = false;
-        xread(fd, &testSignedRom, sizeof(bool));
+        bool teeBackend = false;
+        xread(fd, &teeBackend, sizeof(bool));
 
         close(fd);
 
-        LOGD("Dex file size: %zu", dexSize);
         LOGD("Json file size: %zu", jsonSize);
 
         parseJSON();
 
-        if (trickyStore) {
-            LOGD("TrickyStore module detected!");
-            spoofProvider = false;
+        if (teeBackend) {
+            LOGD("TrickyStore or TEESimulator detected, standing down property spoofing");
             spoofProps = false;
-        }
-
-        if (testSignedRom) {
-            LOGD("--- ROM IS SIGNED WITH TEST KEYS ---");
-            spoofSignature = true;
         }
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *args) override {
-        if (dexVector.empty() || json.empty())
+        if (json.empty())
             return;
 
         UpdateBuildFields();
-
-        if (spoofProvider || spoofSignature) {
-            injectDex();
-        } else {
-            LOGD("Dex file won't be injected since spoofProvider and spoofSignature are false");
-        }
 
         if (spoofProps) {
             if (!doHook()) {
@@ -235,9 +212,6 @@ public:
         }
 
         json.clear();
-
-        dexVector.clear();
-        dexVector.shrink_to_fit();
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs *args) override {
@@ -247,11 +221,8 @@ public:
 private:
     zygisk::Api *api = nullptr;
     JNIEnv *env = nullptr;
-    std::vector<char> dexVector;
     nlohmann::json json;
     bool spoofProps = true;
-    bool spoofProvider = true;
-    bool spoofSignature = false;
 
     void dlclose() {
         LOGD("dlclose zygisk lib");
@@ -272,19 +243,9 @@ private:
             json.erase("DEVICE_INITIAL_SDK_INT");
         }
 
-        if (json.contains("spoofProvider") && json["spoofProvider"].is_boolean()) {
-            spoofProvider = json["spoofProvider"].get<bool>();
-            json.erase("spoofProvider");
-        }
-
         if (json.contains("spoofProps") && json["spoofProps"].is_boolean()) {
             spoofProps = json["spoofProps"].get<bool>();
             json.erase("spoofProps");
-        }
-
-        if (json.contains("spoofSignature") && json["spoofSignature"].is_boolean()) {
-            spoofSignature = json["spoofSignature"].get<bool>();
-            json.erase("spoofSignature");
         }
 
         if (json.contains("DEBUG") && json["DEBUG"].is_boolean()) {
@@ -326,68 +287,6 @@ private:
         if (json.contains("ID") && json["ID"].is_string()) {
             BUILD_ID = json["ID"].get<std::string>();
         }
-    }
-
-    void injectDex() {
-        LOGD("get system classloader");
-        auto clClass = env->FindClass("java/lang/ClassLoader");
-        auto getSystemClassLoader = env->GetStaticMethodID(clClass, "getSystemClassLoader",
-                                                           "()Ljava/lang/ClassLoader;");
-        auto systemClassLoader = env->CallStaticObjectMethod(clClass, getSystemClassLoader);
-
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-            return;
-        }
-
-        LOGD("create class loader");
-        auto dexClClass = env->FindClass("dalvik/system/InMemoryDexClassLoader");
-        auto dexClInit = env->GetMethodID(dexClClass, "<init>",
-                                          "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
-        auto buffer = env->NewDirectByteBuffer(dexVector.data(),
-                                               static_cast<jlong>(dexVector.size()));
-        auto dexCl = env->NewObject(dexClClass, dexClInit, buffer, systemClassLoader);
-
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-            return;
-        }
-
-        LOGD("load class");
-        auto loadClass = env->GetMethodID(clClass, "loadClass",
-                                          "(Ljava/lang/String;)Ljava/lang/Class;");
-        auto entryClassName = env->NewStringUTF("es.chiteroman.playintegrityfix.EntryPoint");
-        auto entryClassObj = env->CallObjectMethod(dexCl, loadClass, entryClassName);
-        auto entryPointClass = (jclass) entryClassObj;
-
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-            return;
-        }
-
-        LOGD("call init");
-        auto entryInit = env->GetStaticMethodID(entryPointClass, "init", "(Ljava/lang/String;ZZ)V");
-        auto jsonStr = env->NewStringUTF(json.dump().c_str());
-        env->CallStaticVoidMethod(entryPointClass, entryInit, jsonStr, spoofProvider,
-                                  spoofSignature);
-
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-        }
-
-        env->DeleteLocalRef(entryClassName);
-        env->DeleteLocalRef(entryClassObj);
-        env->DeleteLocalRef(jsonStr);
-        env->DeleteLocalRef(dexCl);
-        env->DeleteLocalRef(buffer);
-        env->DeleteLocalRef(dexClClass);
-        env->DeleteLocalRef(clClass);
-
-        LOGD("jni memory free");
     }
 
     void UpdateBuildFields() {
@@ -446,33 +345,9 @@ static std::vector<char> readFile(const char *path) {
     return vector;
 }
 
-static bool checkOtaZip() {
-    std::array<char, 256> buffer{};
-    std::string result;
-    bool found = false;
-
-    std::unique_ptr<FILE, decltype(&pclose)> pipe(
-            popen("unzip -l /system/etc/security/otacerts.zip", "r"), pclose);
-    if (!pipe) return false;
-
-    while (fgets(buffer.data(), buffer.size(), pipe.get()) != nullptr) {
-        result += buffer.data();
-        if (result.find("test") != std::string::npos) {
-            found = true;
-            break;
-        }
-    }
-
-    return found;
-}
-
 static void companion(int fd) {
 
-    std::vector<char> dex, json;
-
-    if (std::filesystem::exists(DEX_PATH)) {
-        dex = readFile(DEX_PATH);
-    }
+    std::vector<char> json;
 
     if (std::filesystem::exists(CUSTOM_JSON)) {
         json = readFile(CUSTOM_JSON);
@@ -482,28 +357,24 @@ static void companion(int fd) {
         json = readFile(DEFAULT_JSON);
     }
 
-    size_t dexSize = dex.size();
     size_t jsonSize = json.size();
 
-    xwrite(fd, &dexSize, sizeof(size_t));
     xwrite(fd, &jsonSize, sizeof(size_t));
-
-    if (dexSize > 0) {
-        xwrite(fd, dex.data(), dexSize);
-    }
 
     if (jsonSize > 0) {
         xwrite(fd, json.data(), jsonSize);
     }
 
-    std::string ts(TS_PATH);
-    bool trickyStore = std::filesystem::exists(ts) &&
-                       !std::filesystem::exists(ts + "/disable") &&
-                       !std::filesystem::exists(ts + "/remove");
-    xwrite(fd, &trickyStore, sizeof(bool));
-
-    bool testSignedRom = checkOtaZip();
-    xwrite(fd, &testSignedRom, sizeof(bool));
+    auto moduleActive = [](const std::string &path) {
+        return std::filesystem::exists(path) &&
+               !std::filesystem::exists(path + "/disable") &&
+               !std::filesystem::exists(path + "/remove");
+    };
+    // A hardware-attestation backend (TrickyStore or TEESimulator) already
+    // provides a valid keystore verdict, so PIF stands down its property
+    // spoofing to avoid a redundant, detectable layer on top of it.
+    bool teeBackend = moduleActive(TS_PATH) || moduleActive(TEE_PATH);
+    xwrite(fd, &teeBackend, sizeof(bool));
 }
 
 REGISTER_ZYGISK_MODULE(PlayIntegrityFix)

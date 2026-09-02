@@ -48,7 +48,7 @@ if [ -n "$(resetprop ro.aospa.version)" ]; then
     done
 fi
 
-# Work around supported custom ROM PixelPropsUtils conflict when spoofProvider is disabled
+# Work around supported custom ROM PixelPropsUtils conflict by disabling its spoofing
 if [ -n "$(resetprop persist.sys.pixelprops.pi)" ]; then
     resetprop -n -p persist.sys.pixelprops.pi false
     resetprop -n -p persist.sys.pixelprops.gapps false

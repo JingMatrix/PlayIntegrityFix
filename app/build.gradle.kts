@@ -12,10 +12,6 @@ android {
     ndkVersion = "29.0.14206865"
     buildToolsVersion = "37.0.0"
 
-    buildFeatures {
-        buildConfig = true
-    }
-
     externalNativeBuild.cmake {
         path("src/CMakeLists.txt")
         buildStagingDirectory = layout.buildDirectory.get().asFile
@@ -62,12 +58,6 @@ android {
 
     buildTypes {
         getByName("release") {
-            isMinifyEnabled = true
-            isShrinkResources = true
-            multiDexEnabled = false
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
-            )
             externalNativeBuild {
                 cmake {
                     arguments(
@@ -80,7 +70,6 @@ android {
             }
         }
         getByName("debug") {
-            multiDexEnabled = false
             externalNativeBuild {
                 cmake {
                     arguments("-DCMAKE_BUILD_TYPE=Debug")
@@ -89,21 +78,12 @@ android {
         }
     }
 
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_21
-        targetCompatibility = JavaVersion.VERSION_21
-    }
-
     externalNativeBuild {
         cmake {
             path("src/main/cpp/CMakeLists.txt")
             version = "3.30.5+"
         }
     }
-}
-
-dependencies {
-    implementation(libs.hiddenapibypass)
 }
 
 val moduleFolder = project.rootDir.resolve("module")
@@ -130,15 +110,9 @@ androidComponents.onVariants { variant ->
         dependsOn("updateModuleProp", "assemble$variantNameCapped")
 
         val buildDir = project.layout.buildDirectory.get().asFile
-        val dexFile = if (variant.isMinifyEnabled) {
-            buildDir.resolve("intermediates/dex/${variant.name}/minify${variantNameCapped}WithR8/classes.dex")
-        } else {
-            buildDir.resolve("intermediates/dex/${variant.name}/mergeDex${variantNameCapped}/classes.dex")
-        }
         val soDir = buildDir.resolve("intermediates/stripped_native_libs/${variant.name}/strip${variantNameCapped}DebugSymbols/out/lib")
 
         doLast {
-            dexFile.copyTo(moduleFolder.resolve("classes.dex"), overwrite = true)
             soDir.walk().filter { it.isFile && it.extension == "so" }.forEach { soFile ->
                 soFile.copyTo(moduleFolder.resolve("zygisk/${soFile.parentFile.name}.so"), overwrite = true)
             }
