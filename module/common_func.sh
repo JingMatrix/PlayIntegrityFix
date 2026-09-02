@@ -43,6 +43,34 @@ resetprop_if_diff() {
     [ -z "$CURRENT" ] || [ "$CURRENT" = "$EXPECTED" ] || $RESETPROP "$NAME" "$EXPECTED"
 }
 
+# resetprop_delete <prop name>...
+# Some properties must be ABSENT, not merely empty. Where a property is only created in
+# response to an error condition, its very existence carries the signal, independently of
+# the value stored in it. Blanking such a property leaves the key in the property area, so a
+# check that tests for existence rather than for content still sees it. Delete when the
+# resetprop implementation supports it; fall back to blanking on older ones that cannot.
+# The property list is captured once and matched with shell globbing: piping resetprop into
+# `grep -q` makes it exit early and the KernelSU (ksud) implementation panics on SIGPIPE.
+resetprop_delete() {
+    local NAME
+    local LIST="$(resetprop)"
+
+    for NAME in "$@"; do
+        # key present? match the name, not the value — an empty value still counts
+        case "$LIST" in
+            *"[$NAME]:"*) ;;
+            *) continue ;;
+        esac
+
+        if resetprop --delete "$NAME" >/dev/null 2>&1; then
+            ui_print "- Deleted $NAME"
+        else
+            $RESETPROP "$NAME" ""
+            ui_print "- Could not delete $NAME, blanked it instead"
+        fi
+    done
+}
+
 # resetprop_if_match <prop name> <value match string> <new value>
 resetprop_if_match() {
     local NAME="$1"

@@ -198,8 +198,13 @@ public:
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *args) override {
-        if (json.empty())
+        // Nothing to spoof: either no json at all, or one that only turned
+        // spoofing off, e.g. because the device already runs the build we
+        // would otherwise fake.
+        if (json.empty()) {
+            dlclose();
             return;
+        }
 
         UpdateBuildFields();
 

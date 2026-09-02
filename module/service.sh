@@ -39,3 +39,11 @@ resetprop_if_diff vendor.boot.vbmeta.device_state locked
 
 # Other
 resetprop_if_diff sys.oem_unlock_allowed 0
+
+# Verified-boot failure residue.
+# These keys only exist once the bootloader has rejected a partition, so spoofing
+# verifiedbootstate/vbmeta.device_state while leaving them behind is self-contradicting:
+# the state says "green/locked" but the error keys say a partition failed verification.
+# They must be removed, not blanked — see resetprop_delete in common_func.sh.
+resetprop_delete ro.boot.verifiedbooterror ro.boot.verifyerrorpart \
+                 vendor.boot.verifiedbooterror vendor.boot.verifyerrorpart 
