@@ -1,6 +1,7 @@
 #include <android/log.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
+#include <map>
 #include "zygisk.hpp"
 #include "dobby.h"
 #include "json.hpp"
@@ -68,7 +69,46 @@ static bool DEBUG = false;
 #else
 static bool DEBUG = true;
 #endif
-static std::string DEVICE_INITIAL_SDK_INT = "21", SECURITY_PATCH, BUILD_ID;
+// Empty means "whatever the device says". Setting DEVICE_INITIAL_SDK_INT in
+// pif.json is the legacy trick of claiming the device shipped before hardware
+// attestation existed; it is an override, not a default, because no fingerprint
+// says when the device it names first shipped.
+static std::string DEVICE_INITIAL_SDK_INT;
+
+static std::string systemProp(const char *name) {
+    char value[PROP_VALUE_MAX] = {0};
+    if (__system_property_get(name, value) > 0) return value;
+    return {};
+}
+
+// Partitions whose properties describe the device itself. ro.system is missing
+// on purpose: on a Pixel it holds a generic system image and gets its own
+// values further down.
+static constexpr const char *DEVICE_PARTITIONS[] = {
+        "bootimage", "odm", "product", "system_ext", "vendor", "vendor_dlkm",
+};
+
+// The exact properties we answer differently, and what we answer. Matching on a
+// suffix cannot express this mapping, and the attached Pixel 6 (oriole, Android
+// 17 canary ZP11.260717.006) shows both ways that breaks:
+//
+//   ro.build.fingerprint         google/oriole_beta/oriole:CANARY/ZP11.260717.006/16004061:user/release-keys
+//   ro.system.build.fingerprint  google/generic_system_google/generic:CANARY/ZP11.260717.006/16004061:user/release-keys
+//
+// The system partition is a generic system image and says so, both there and in
+// ro.product.system.{name,device,model}, while odm, product, system_ext, vendor
+// and vendor_dlkm all name the device. Rewriting every *.build.fingerprint with
+// one value describes a Pixel that has never shipped.
+//
+//   ro.product.first_api_level   31
+//   ro.vendor.api_level          31
+//   ro.board.api_level           202704
+//   ro.llndk.api_level           202704
+//
+// All four end in "api_level", only the first is the launch SDK that
+// Build.VERSION.DEVICE_INITIAL_SDK_INT reads, and the last two are not even
+// counted on the same scale.
+static std::map<std::string, std::string, std::less<>> PROPS;
 
 typedef void (*T_Callback)(void *, const char *, const char *, uint32_t);
 
@@ -86,18 +126,8 @@ static void modify_callback(void *cookie, const char *name, const char *value, u
         value = "stopped";
     } else if (prop == "sys.usb.state") {
         value = "mtp";
-    } else if (prop.ends_with("api_level")) {
-        if (!DEVICE_INITIAL_SDK_INT.empty()) {
-            value = DEVICE_INITIAL_SDK_INT.c_str();
-        }
-    } else if (prop.ends_with(".security_patch")) {
-        if (!SECURITY_PATCH.empty()) {
-            value = SECURITY_PATCH.c_str();
-        }
-    } else if (prop.ends_with(".build.id")) {
-        if (!BUILD_ID.empty()) {
-            value = BUILD_ID.c_str();
-        }
+    } else if (auto it = PROPS.find(prop); it != PROPS.end()) {
+        value = it->second.c_str();
     }
 
     if (strcmp(oldValue, value) == 0) {
@@ -182,12 +212,20 @@ public:
             json = nlohmann::json::parse(jsonStr, nullptr, false, true);
         }
 
+        // Anything but an object is no configuration at all: a malformed file
+        // parses to a discarded value, which is not empty and cannot be
+        // iterated, so normalise it away before anyone looks at it.
+        if (!json.is_object()) {
+            if (jsonSize > 0) LOGE("Couldn't parse json, ignoring it");
+            json = nlohmann::json::object();
+        }
+
         bool teeBackend = false;
         xread(fd, &teeBackend, sizeof(bool));
 
         close(fd);
 
-        LOGD("Json file size: %zu", jsonSize);
+        LOGD("PIF built " __DATE__ " " __TIME__ ": %zu bytes of json for %s", jsonSize, name.c_str());
 
         parseJSON();
 
@@ -198,7 +236,8 @@ public:
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *args) override {
-        // Nothing to spoof: either no json at all, or one that only turned
+        // Nothing to spoof: no json at all, the shipped placeholder that stands
+        // in for one the user never configured, or a json that only turned
         // spoofing off, e.g. because the device already runs the build we
         // would otherwise fake.
         if (json.empty()) {
@@ -206,7 +245,16 @@ public:
             return;
         }
 
-        UpdateBuildFields();
+        // The device may already report everything the json asks for, typically
+        // because it runs the very build we picked. Faking what is already true
+        // buys nothing and leaves a second, contradictable layer behind, so in
+        // that case stand down entirely instead of hooking property reads.
+        if (UpdateBuildFields() == 0) {
+            LOGD("Device already reports the spoofed build, standing down");
+            json.clear();
+            dlclose();
+            return;
+        }
 
         if (spoofProps) {
             if (!doHook()) {
@@ -272,42 +320,205 @@ private:
             }
 
             if (vector.size() == 8) {
-                json["BRAND"] = vector[0];
-                json["PRODUCT"] = vector[1];
-                json["DEVICE"] = vector[2];
-                json["RELEASE"] = vector[3];
-                json["ID"] = vector[4];
-                json["INCREMENTAL"] = vector[5];
-                json["TYPE"] = vector[6];
-                json["TAGS"] = vector[7];
+                // A value the user spelled out wins over the one we read off the
+                // fingerprint: they know their target, we are only unpacking a string.
+                auto fill = [this](const char *key, const std::string &value) {
+                    if (!json.contains(key)) json[key] = value;
+                };
+
+                fill("BRAND", vector[0]);
+                fill("PRODUCT", vector[1]);
+                fill("DEVICE", vector[2]);
+                fill("ID", vector[4]);
+                fill("INCREMENTAL", vector[5]);
+                fill("TYPE", vector[6]);
+                fill("TAGS", vector[7]);
+
+                // Build.DISPLAY is the build id again on a Pixel user build, and
+                // ro.build.description spells the same values out; spoofing the id
+                // while leaving these two behind is a contradiction inside the very
+                // process we are dressing up.
+                fill("DISPLAY", vector[4]);
+
+                // The fourth field is release_or_codename, not release. The attached
+                // canary Pixel puts CANARY there while ro.build.version.release reads
+                // 17, so a codename must not land in Build.VERSION.RELEASE: it would
+                // contradict the very property that field is read from. Only a
+                // numeric one is both, and for the rest the release number cannot be
+                // derived from the fingerprint at all - action.sh knows it and passes
+                // it as RELEASE.
+                fill("RELEASE_OR_CODENAME", vector[3]);
+
+                // Build.VERSION.RELEASE_OR_CODENAME is not a value of its own: it
+                // is CODENAME, or RELEASE once CODENAME reads REL. Claiming CANARY
+                // for one and REL for the other describes a platform that cannot
+                // exist, so the two are decided together.
+                if (vector[3].find_first_not_of("0123456789.") == std::string::npos) {
+                    fill("RELEASE", vector[3]);
+                    fill("CODENAME", "REL");
+                } else {
+                    fill("CODENAME", vector[3]);
+                }
             } else {
+                // Leaving it in json would write the malformed string straight into
+                // Build.FINGERPRINT, contradicting every field we did not derive.
                 LOGE("Error parsing fingerprint values!");
+                json.erase("FINGERPRINT");
             }
         }
 
-        if (json.contains("SECURITY_PATCH") && json["SECURITY_PATCH"].is_string()) {
-            SECURITY_PATCH = json["SECURITY_PATCH"].get<std::string>();
+        buildPropMap();
+    }
+
+    // Which value belongs on which property is decided here, once, from the
+    // configuration - see the comment on PROPS for why this cannot be a set of
+    // suffix tests.
+    void buildPropMap() {
+        PROPS.clear();
+
+        auto get = [this](const char *key) -> std::string {
+            auto it = json.find(key);
+            if (it == json.end() || !it->is_string()) return {};
+            return it->get<std::string>();
+        };
+
+        const std::string brand = get("BRAND"), product = get("PRODUCT"), device = get("DEVICE"),
+                model = get("MODEL"), manufacturer = get("MANUFACTURER"), id = get("ID"),
+                incremental = get("INCREMENTAL"), type = get("TYPE"), tags = get("TAGS"),
+                release = get("RELEASE"), codename = get("RELEASE_OR_CODENAME"),
+                buildCodename = get("CODENAME"), fingerprint = get("FINGERPRINT"),
+                securityPatch = get("SECURITY_PATCH");
+
+        // A value we do not have is one we cannot improve on: leave the property
+        // out of the map and the device answers it itself.
+        auto set = [](const std::string &name, const std::string &value) {
+            if (!value.empty()) PROPS[name] = value;
+        };
+
+        // What one build looks like from any partition. The reference device
+        // reports these six identically under ro.build.*, ro.odm.*, ro.product.*,
+        // ro.system.*, ro.system_ext.*, ro.vendor.* and ro.vendor_dlkm.*, so they
+        // are the part that really is partition-independent.
+        auto buildProps = [&](const std::string &prefix) {
+            set(prefix + "build.id", id);
+            set(prefix + "build.tags", tags);
+            set(prefix + "build.type", type);
+            set(prefix + "build.version.incremental", incremental);
+            set(prefix + "build.version.release", release);
+            set(prefix + "build.version.release_or_codename", codename);
+        };
+
+        // Who the build was made for. Every partition but system names the device.
+        auto productProps = [&](const std::string &infix, const std::string &name,
+                                const std::string &dev, const std::string &mdl) {
+            set("ro.product." + infix + "brand", brand);
+            set("ro.product." + infix + "manufacturer", manufacturer);
+            set("ro.product." + infix + "name", name);
+            set("ro.product." + infix + "device", dev);
+            set("ro.product." + infix + "model", mdl);
+        };
+
+        buildProps("ro.");
+        productProps("", product, device, model);
+
+        set("ro.build.fingerprint", fingerprint);
+        set("ro.build.display.id", get("DISPLAY"));
+        set("ro.build.version.security_patch", securityPatch);
+
+        // The remaining spellings of the same release. The reference device shows
+        // all three agreeing - codename, all_codenames and
+        // release_or_preview_display all read CANARY next to release 17 - and a
+        // shipped build has them read REL, REL and the release number.
+        set("ro.build.version.codename", buildCodename);
+        set("ro.build.version.all_codenames", buildCodename);
+        set("ro.build.version.release_or_preview_display", codename);
+
+        // ro.build.flavor and ro.build.description restate the fingerprint in the
+        // shapes the build system writes them: <product>-<type>, and that followed
+        // by the release, id, incremental and tags. Neither was spoofed before, and
+        // either one alone gives away every value the fingerprint just claimed.
+        if (!product.empty() && !type.empty()) {
+            const std::string flavor = product + "-" + type;
+            set("ro.build.flavor", flavor);
+            set("ro.build.description",
+                flavor + " " + codename + " " + id + " " + incremental + " " + tags);
         }
 
-        if (json.contains("ID") && json["ID"].is_string()) {
-            BUILD_ID = json["ID"].get<std::string>();
+        // Build.VERSION.DEVICE_INITIAL_SDK_INT reads this property and no other,
+        // and the honest answer is the one the device already gives. It is put in
+        // the map rather than left out of it so the log says what GMS was told,
+        // and so an explicit DEVICE_INITIAL_SDK_INT reads as the override it is:
+        // a Pixel 6 that reports 21 here contradicts the model it claims, which
+        // really did launch on 31.
+        set("ro.product.first_api_level",
+            DEVICE_INITIAL_SDK_INT.empty() ? systemProp("ro.product.first_api_level")
+                                           : DEVICE_INITIAL_SDK_INT);
+
+        // Attestation is told the shipping product, so a beta build names the
+        // stable one here: oriole_beta reports oriole.
+        std::string attestation = product;
+        if (attestation.ends_with("_beta")) attestation.resize(attestation.size() - 5);
+        set("ro.product.name_for_attestation", attestation);
+
+        for (const char *partition: DEVICE_PARTITIONS) {
+            const std::string prefix = std::string("ro.") + partition + ".";
+            buildProps(prefix);
+            set(prefix + "build.fingerprint", fingerprint);
+            set(prefix + "build.security_patch", securityPatch);
+            productProps(std::string(partition) + ".", product, device, model);
+        }
+
+        // The system partition. A Pixel ships the generic system image there and
+        // names it as such; claiming otherwise would be the one inconsistency a
+        // stock device never shows. Any other brand builds system for the device,
+        // so it keeps the device identity.
+        std::string systemProduct = product, systemDevice = device, systemModel = model,
+                systemFingerprint = fingerprint;
+
+        if (brand == "google" && !fingerprint.empty()) {
+            systemProduct = "generic_system_google";
+            systemDevice = "generic";
+            systemModel = "Generic System";
+            systemFingerprint = brand + "/" + systemProduct + "/" + systemDevice + ":" + codename +
+                                "/" + id + "/" + incremental + ":" + type + "/" + tags;
+        }
+
+        buildProps("ro.system.");
+        set("ro.system.build.fingerprint", systemFingerprint);
+        productProps("system.", systemProduct, systemDevice, systemModel);
+
+        LOGD("buildPropMap: %zu properties", PROPS.size());
+
+        if (DEBUG) {
+            for (const auto &[name, value]: PROPS) LOGD("  %s = %s", name.c_str(), value.c_str());
         }
     }
 
-    void UpdateBuildFields() {
+    // Returns how many fields actually had to be changed.
+    size_t UpdateBuildFields() {
         jclass buildClass = env->FindClass("android/os/Build");
         jclass versionClass = env->FindClass("android/os/Build$VERSION");
+        size_t changed = 0;
+
+        LOGD("UpdateBuildFields: begin, %zu entries", json.size());
 
         for (auto &[key, val]: json.items()) {
             if (!val.is_string()) continue;
 
             const char *fieldName = key.c_str();
 
+            // A field has to be written through the class that declares it. Recent ART
+            // validates the jfieldID against the class passed to SetStaticObjectField and
+            // aborts the process when they disagree ("Direct field pointer ... not found
+            // in hierarchy of class java.lang.Class<android.os.Build>"), so RELEASE,
+            // INCREMENTAL and SECURITY_PATCH must go to Build$VERSION, not to Build.
+            jclass declaringClass = buildClass;
             jfieldID fieldID = env->GetStaticFieldID(buildClass, fieldName, "Ljava/lang/String;");
 
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
 
+                declaringClass = versionClass;
                 fieldID = env->GetStaticFieldID(versionClass, fieldName, "Ljava/lang/String;");
 
                 if (env->ExceptionCheck()) {
@@ -316,20 +527,68 @@ private:
                 }
             }
 
-            if (fieldID != nullptr) {
-                std::string str = val.get<std::string>();
-                const char *value = str.c_str();
-                jstring jValue = env->NewStringUTF(value);
+            if (fieldID == nullptr) continue;
 
-                env->SetStaticObjectField(buildClass, fieldID, jValue);
-                if (env->ExceptionCheck()) {
-                    env->ExceptionClear();
-                    continue;
-                }
+            std::string str = val.get<std::string>();
+            const char *value = str.c_str();
+            const char *className = declaringClass == versionClass ? "Build$VERSION" : "Build";
 
-                LOGD("Set '%s' to '%s'", fieldName, value);
+            bool known = false;
+            std::string current = FieldValue(declaringClass, fieldID, known);
+
+            // Every write is announced before it happens: should ART abort the
+            // process over one of them, the last line in the log names the field,
+            // the class it was resolved on and the id we handed to JNI.
+            LOGD("%s.%s: id=%p current=%s'%s' target='%s'", className, fieldName, fieldID,
+                 known ? "" : "(unreadable)", current.c_str(), value);
+
+            if (known && current == str) continue;
+
+            jstring jValue = env->NewStringUTF(value);
+
+            env->SetStaticObjectField(declaringClass, fieldID, jValue);
+            env->DeleteLocalRef(jValue);
+
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                LOGE("%s.%s: write threw, left alone", className, fieldName);
+                continue;
             }
+
+            changed++;
+            LOGD("%s.%s: written", className, fieldName);
         }
+
+        LOGD("UpdateBuildFields: done, %zu changed", changed);
+
+        return changed;
+    }
+
+    // Current value of a static string field. Reading the field rather than the
+    // property avoids PROP_VALUE_MAX truncation, and lets us leave alone a field
+    // that already holds what we were going to write.
+    std::string FieldValue(jclass clazz, jfieldID fieldID, bool &known) {
+        std::string value;
+        known = false;
+
+        auto current = (jstring) env->GetStaticObjectField(clazz, fieldID);
+
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return value;
+        }
+
+        if (current == nullptr) return value;
+
+        if (const char *raw = env->GetStringUTFChars(current, nullptr)) {
+            value = raw;
+            known = true;
+            env->ReleaseStringUTFChars(current, raw);
+        }
+
+        env->DeleteLocalRef(current);
+
+        return value;
     }
 };
 
@@ -354,6 +613,10 @@ static void companion(int fd) {
 
     std::vector<char> json;
 
+    // /data/adb/pif.json is the user's own configuration and a fork may drop a
+    // custom.pif.json next to the module; the module's own pif.json is only a
+    // placeholder unless somebody deliberately filled it in, and an empty one
+    // reads as "nothing configured" on the other side.
     if (std::filesystem::exists(CUSTOM_JSON)) {
         json = readFile(CUSTOM_JSON);
     } else if (std::filesystem::exists(CUSTOM_JSON_FORK)) {

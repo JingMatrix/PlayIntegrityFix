@@ -1,6 +1,20 @@
-{
-  "FINGERPRINT": "google/oriole_beta/oriole:16/BP22.250325.012/13467521:user/release-keys",
-  "MANUFACTURER": "Google",
-  "MODEL": "Pixel 6",
-  "SECURITY_PATCH": "2025-04-05"
-}
+// Placeholder: this module ships no fingerprint of its own.
+//
+// A hardcoded fingerprint is stale the day it is packaged and is shared by
+// every user of the release, so nothing is spoofed until you provide one:
+//
+//   * press the module's action button (Magisk / KernelSU / APatch) to fetch
+//     the current Pixel build into /data/adb/pif.json, or
+//   * write your own /data/adb/pif.json.
+//
+// Every property is derived from FINGERPRINT, MODEL, MANUFACTURER, RELEASE and
+// SECURITY_PATCH, and any of those may be given explicitly to override what the
+// fingerprint says. One value is not in a fingerprint at all:
+//
+//   "DEVICE_INITIAL_SDK_INT": 21
+//
+// claims the device shipped before hardware attestation existed. It is off by
+// default, because it contradicts any modern Pixel a fingerprint names.
+//
+// An empty object means "not configured", so this file is ignored as it is.
+{}

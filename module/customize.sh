@@ -61,10 +61,15 @@ if [ -d "/data/adb/modules/MagiskHidePropsConf" ]; then
     ui_print "! WARNING, MagiskHidePropsConf module may cause issues with PIF."
 fi
 
-# Check custom fingerprint
+# Check custom fingerprint. The module ships no fingerprint of its own, only a
+# placeholder, so /data/adb/pif.json is the whole configuration: moving it aside
+# on an update would silently turn spoofing off.
 if [ -f "/data/adb/pif.json" ]; then
-    ui_print "- Backup custom pif.json"
-    mv -f /data/adb/pif.json /data/adb/pif.json.old
+    ui_print "- Keeping your /data/adb/pif.json"
+else
+    ui_print "! No fingerprint configured, nothing will be spoofed yet"
+    ui_print "! Run the module action to fetch the current Pixel build,"
+    ui_print "! or write your own /data/adb/pif.json"
 fi
 
 # give exec perm to action.sh
